@@ -36,14 +36,44 @@ namespace Fwoign
             public string Remaining = "";    // 00:02:10
             public double Percent;           // 整任务进度（多分区时由各分区加权得到）
             public double LastRawPct;        // 上次收到的「当前分区」百分比，用来识别分区切换
-            public int PartIdx;              // 客户端当前处于第几个分区（0 基）
+            public int PartIdx;              // 客户端当前处于第几个分区（0 基，显示用）
+            public readonly PartTracker Parts = new PartTracker();   // 分区序号跟踪
             public bool RawLogged;           // 是否已把首条原始状态串写进详细日志
-            public readonly List<double> SeenTotals = new List<double>();   // 出现过的分区总字节（按出现顺序）
             public DateTime Updated = DateTime.Now;
             public DateTime StartedAt;       // 首次收到进度的时间（本机时钟，用于每秒刷新用时）
             public double Bpm;               // 客户端上报的速率（字节/分钟）
             public double CopiedBytes;       // 已拷贝字节
             public double TotalBytes;        // 当前分区总量（字节）
+        }
+
+        /// <summary>
+        /// 分区进度跟踪：只根据客户端自报的「当前分区总量」变化推进序号，
+        /// 不依赖镜像 d1.partitions 与实际分区的对应关系（那层对应经常不一致）。
+        /// </summary>
+        public class PartTracker
+        {
+            private const double Tol = 1024.0 * 1024.0;   // 1MB 容差
+
+            public int Seq = -1;        // 0 基分区序号
+            public double Total;        // 当前分区的总字节（客户端上报）
+
+            /// <summary>喂一条上报，返回是否发生了换区；reason 为换区原因（无换区时为 null）。</summary>
+            public bool Update(double newTotal, double lastPct, double pct, int totalParts, out string reason)
+            {
+                reason = null;
+                bool sizeChanged = newTotal > 0 && Total > 0 && Math.Abs(newTotal - Total) > Tol;
+                bool pctRestart = lastPct > 70.0 && pct < 10.0;
+
+                if (Seq < 0) { Seq = 0; }
+                else if ((sizeChanged || pctRestart) && Seq < Math.Max(1, totalParts) - 1)
+                {
+                    Seq++;
+                    reason = sizeChanged ? "总量变化" : "进度重置";
+                }
+
+                if (newTotal > 0) Total = newTotal;
+                return reason != null;
+            }
         }
 
         private TcpListener _tcp;
@@ -133,6 +163,17 @@ namespace Fwoign
 
         /// <summary>本次镜像的分区数（单播时用；多播由发送端提供）。0 = 未知。</summary>
         public int ImagePartCount;
+
+        /// <summary>分区总数：优先用镜像里实际的分区文件个数（d1p*.img），
+        /// 其次才用 d1.partitions 的行数——后者可能与实际分区数不一致。</summary>
+        public int TotalParts
+        {
+            get
+            {
+                if (ImagePartCount > 0) return ImagePartCount;
+                return PartSizes != null ? PartSizes.Length : 0;
+            }
+        }
 
         /// <summary>镜像各分区的字节大小（读 d1.partitions），用于把客户端上报的 totalsize 换算成分区序号。</summary>
         public long[] PartSizes;
@@ -313,7 +354,7 @@ namespace Fwoign
                 {
                     // 只有「最后一个分区也到 99% 以上」才算完成；
                     // Percent 是当前分区的进度，直接用它会把「前一个分区刚满 100%」误判成完成（P1-03）
-                    int total = PartSizes != null ? PartSizes.Length : ImagePartCount;
+                    int total = TotalParts;
                     bool lastPart = total > 0 ? (c.PartIdx >= total - 1) : true;
                     bool nearlyDone = lastPart && c.Percent >= Tuning.DetectMulticastDonePercent && !(Multicast != null && Multicast.IsFailed);
                     lock (_gate)
@@ -1098,16 +1139,6 @@ namespace Fwoign
         /// 按「分区设备字节首次出现的顺序」给分区编号，返回 0 基序号。
         /// 容差 1MB：同一分区多次上报的数值一致，只有换分区才会变。
         /// </summary>
-        private static int NotePartSize(ClientState c, double bytes)
-        {
-            for (int i = 0; i < c.SeenTotals.Count; i++)
-            {
-                if (Math.Abs(c.SeenTotals[i] - bytes) <= 1024.0 * 1024.0) return i;
-            }
-            c.SeenTotals.Add(bytes);
-            return c.SeenTotals.Count - 1;
-        }
-
         private void RecordClient(string ip, string mac, string state, string result, bool notify)
         {
             bool isNew = false;
@@ -1148,28 +1179,6 @@ namespace Fwoign
             if (notify) RaiseClients();
         }
 
-        /// <summary>
-        /// 把客户端上报的 totalsize（字节）匹配到镜像分区表的第几个分区。
-        /// 允许 2% 或 1MB 的误差：设备大小与镜像记录可能有对齐差异。
-        /// 返回 -1 表示无法判定。
-        /// </summary>
-        private static int MatchPartIndex(long[] layout, string totalsize)
-        {
-            if (layout == null || layout.Length == 0 || string.IsNullOrWhiteSpace(totalsize)) return -1;
-
-            double v;
-            if (!double.TryParse(totalsize.Trim(), NumberStyles.Float, CultureInfo.InvariantCulture, out v) || v <= 0)
-                return -1;
-
-            for (int i = 0; i < layout.Length; i++)
-            {
-                double size = layout[i];
-                double tol = Math.Max(1024.0 * 1024.0, size * 0.02);
-                if (Math.Abs(size - v) <= tol) return i;
-            }
-            return -1;
-        }
-
         private void UpdateProgress(string ip, string mac, string statusB64)
         {
             string line;
@@ -1208,45 +1217,30 @@ namespace Fwoign
                 // 客户端上报的是「当前分区」的百分比，每个分区都会 0→100%。
                 // 进度条因此按「每个分区 0-100%」显示，同时在进度列标出分区序号，
                 // 避免 Windows 三分区时看起来反复归零又跑满。
-                long[] sizes = null;
-                MulticastSession mc = Multicast;
-                if (mc != null) sizes = mc.PartitionSizes;
+                int totalParts = TotalParts;
 
-                int totalParts = (sizes != null ? sizes.Length : ImagePartCount);
-
-                // 分区号判定：优先用客户端上报的 totalsize（第 7 字段，设备总字节）
-                // 与镜像 d1.partitions 里的分区大小做匹配——这是精确的，不依赖百分比推断。
-                // 匹配不到（例如备份任务、或镜像没有 d1.partitions）时，退回「百分比大幅回落」的推断。
-                long[] layout = PartSizes;
+                // 分区号判定：只看客户端自报的「当前分区总量」是否变化。
+                // 不拿镜像 d1.partitions 反查序号——镜像表与实际分区数量/顺序不一致时，
+                // 会把第 3 个分区匹配成第 1 个（实测出现 1/4、2/4、1/4、2/4）。
                 double totalBytesOfPart = 0;
                 if (p.Length > 6)
                     double.TryParse(p[6].Trim(), NumberStyles.Float, CultureInfo.InvariantCulture, out totalBytesOfPart);
 
-                int matched = MatchPartIndex(layout, totalBytesOfPart.ToString("F0", CultureInfo.InvariantCulture));
-                if (matched < 0 && p.Length > 4)
+                string reason;
+                if (c.Parts.Update(totalBytesOfPart, c.LastRawPct, pct, totalParts, out reason))
                 {
-                    // 退一步：拿「当前分区总量」（第 5 字段，形如 13.70GiB）再匹配一次
-                    double tb = ToBytes(p[4]);
-                    if (tb > 0) matched = MatchPartIndex(layout, tb.ToString("F0", CultureInfo.InvariantCulture));
+                    try
+                    {
+                        Log.Detail("分区切换：{0} 进入第 {1}/{2} 个分区（总量 {3}，原因：{4}）",
+                            ip, c.Parts.Seq + 1, totalParts,
+                            c.Parts.Total > 0
+                                ? (c.Parts.Total / 1048576.0).ToString("0.0", CultureInfo.InvariantCulture) + "MB"
+                                : "未知",
+                            reason);
+                    }
+                    catch { }
                 }
-
-                if (matched < 0 && totalBytesOfPart > 0)
-                {
-                    // 镜像分区表缺失/不一致时的兜底：按「设备字节首次出现的顺序」编号。
-                    // 每个分区的设备大小不同，出现一个新的 size 就说明进入了下一个分区，
-                    // 这比"百分比回落"可靠得多（实测 4 分区时回落判据会漏掉 1~2 次换区）。
-                    matched = NotePartSize(c, totalBytesOfPart);
-                }
-
-                if (matched >= 0)
-                {
-                    c.PartIdx = matched;
-                }
-                else if (totalParts > 1)
-                {
-                    if (pct + 15.0 < c.LastRawPct && c.PartIdx < totalParts - 1) c.PartIdx++;
-                    if (c.PartIdx < 0) c.PartIdx = 0;
-                }
+                c.PartIdx = c.Parts.Seq < 0 ? 0 : c.Parts.Seq;
 
                 if (!c.RawLogged)
                 {

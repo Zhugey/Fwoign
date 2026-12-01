@@ -3,7 +3,7 @@
 Windows 原生的局域网整盘网刻服务端：**PXE + iPXE + FOG 的 FOS 成像引擎（partclone）+ haneWIN NFS**。
 在 Windows 10/11 上批量备份 / 还原整盘，不需要任何 Linux 服务端。
 
-当前版本：**V1.0.0**
+当前版本：**V1.0.1**
 
 ---
 
